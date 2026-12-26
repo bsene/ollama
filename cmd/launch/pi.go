@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -33,20 +34,48 @@ const (
 func (p *Pi) String() string { return "Pi" }
 
 func (p *Pi) Run(model string, _ []LaunchModel, args []string) error {
-	forward := piLaunchArgs(model, args)
 	bin, err := preparePi(IntegrationLaunchRequest{ExtraArgs: args})
 	if err != nil {
 		return err
 	}
-	cmd := exec.Command(bin, forward...)
+	return runPi(bin, model, args)
+}
+
+func runPi(bin, model string, args []string) error {
+	cmd := exec.Command(bin, piLaunchArgs(model, args)...)
 	cmd.Env = append(os.Environ(), "OLLAMA_LAUNCH_PI=1")
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	return cmd.Run()
 }
 
+// ensurePiModel downloads a missing local model requested with --model. Pi
+// handles Cloud models, server errors, and models selected in its own arguments.
+func ensurePiModel(ctx context.Context, req IntegrationLaunchRequest, policy LaunchPolicy) error {
+	model := strings.TrimPrefix(req.ModelOverride, "ollama/")
+	if model == "" || strings.HasPrefix(model, "cloud/") || isCloudModelName(model) || piHasModelArg(req.ExtraArgs) {
+		return nil
+	}
+	client, err := api.ClientFromEnvironment()
+	if err != nil {
+		return err
+	}
+	var status api.StatusError
+	if _, err := client.Show(ctx, &api.ShowRequest{Model: model}); !errors.As(err, &status) || status.StatusCode != http.StatusNotFound {
+		return ctx.Err()
+	}
+	if piOffline(req.ExtraArgs) {
+		return fmt.Errorf("model %q is not installed and cannot be downloaded offline; run 'ollama pull %s' online first", model, model)
+	}
+	return pullMissingModelWithPolicy(ctx, client, model, policy.missingModelPolicy())
+}
+
+func piOffline(args []string) bool {
+	env := strings.ToLower(os.Getenv("PI_OFFLINE"))
+	return slices.Contains(args, "--offline") || env == "1" || env == "true" || env == "yes"
+}
+
 func preparePi(req IntegrationLaunchRequest) (string, error) {
-	offlineEnv := strings.ToLower(os.Getenv("PI_OFFLINE"))
-	offline := slices.Contains(req.ExtraArgs, "--offline") || offlineEnv == "1" || offlineEnv == "true" || offlineEnv == "yes"
+	offline := piOffline(req.ExtraArgs)
 	if offline {
 		if _, err := exec.LookPath("pi"); err != nil {
 			return "", fmt.Errorf("Pi is missing and offline setup was requested; install Pi online first")
@@ -116,15 +145,19 @@ func piLaunchArgs(model string, args []string) []string {
 		return args
 	}
 	model = "ollama/" + strings.TrimPrefix(model, "ollama/")
-	nativeArgs := args
-	if end := slices.Index(args, "--"); end >= 0 {
-		nativeArgs = args[:end]
-	}
-	if idx := slices.Index(nativeArgs, "--model"); idx >= 0 && idx+1 < len(nativeArgs) {
+	if piHasModelArg(args) {
 		return args
 	}
 	// Pi treats a qualified model ID as a hint unless the provider is explicit.
 	return append([]string{"--provider", "ollama", "--model", model}, args...)
+}
+
+func piHasModelArg(args []string) bool {
+	if end := slices.Index(args, "--"); end >= 0 {
+		args = args[:end]
+	}
+	idx := slices.Index(args, "--model")
+	return idx >= 0 && idx+1 < len(args)
 }
 
 //go:embed pi_setup.mjs

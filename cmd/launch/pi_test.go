@@ -1,7 +1,11 @@
 package launch
 
 import (
+	"cmp"
+	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -183,6 +187,116 @@ func TestPiRequiresSupportedVersionBeforePluginSetup(t *testing.T) {
 			calls, err := os.ReadFile(log)
 			if err != nil || string(calls) != "--version\n" {
 				t.Fatalf("incompatible Pi must stop before package setup: %s (%v)", calls, err)
+			}
+		})
+	}
+}
+
+func TestPiLaunchMissingModel(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a POSIX fake Pi executable")
+	}
+	const model = "missing:1b"
+	launched := "--provider ollama --model ollama/" + model
+	for _, tc := range []struct {
+		name        string
+		model       string
+		args        []string
+		installed   bool
+		interactive bool
+		yes         bool
+		decline     bool
+		pullError   bool
+		unreachable bool
+		wantPrompt  bool
+		wantPull    bool
+		wantLaunch  string
+		wantErr     string
+	}{
+		{name: "installed model starts without a question", model: model, installed: true, interactive: true, wantLaunch: launched},
+		{name: "accepted download starts Pi", model: model, interactive: true, wantPrompt: true, wantPull: true, wantLaunch: launched},
+		{name: "qualified name is downloaded without its provider", model: "ollama/" + model, interactive: true, wantPrompt: true, wantPull: true, wantLaunch: launched},
+		{name: "declined download does not start Pi", model: model, interactive: true, decline: true, wantPrompt: true, wantErr: "cancelled"},
+		{name: "yes downloads without a question", model: model, yes: true, wantPull: true, wantLaunch: launched},
+		{name: "headless launch explains how to download", model: model, wantErr: "run 'ollama pull missing:1b' first, or use --yes"},
+		{name: "failed download does not start Pi", model: model, yes: true, pullError: true, wantPull: true, wantErr: "failed to pull missing:1b"},
+		{name: "offline never downloads", model: model, args: []string{"--offline"}, yes: true, wantErr: "cannot be downloaded offline"},
+		{name: "unreachable server is left to Pi", model: model, yes: true, unreachable: true, wantLaunch: launched},
+		{name: "server Cloud model is never downloaded", model: "fixture:cloud", yes: true, wantLaunch: "--provider ollama --model ollama/fixture:cloud"},
+		{name: "direct Cloud model is never downloaded", model: "cloud/fixture", yes: true, wantLaunch: "--provider ollama --model ollama/cloud/fixture"},
+		{name: "model in Pi arguments goes directly to Pi", model: model, args: []string{"--model", "other"}, yes: true, wantLaunch: "--model other"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			setTestHome(t, root)
+			t.Setenv("PATH", root)
+			t.Setenv("PI_OFFLINE", "")
+			log := filepath.Join(root, "launched.log")
+			linkScript(t, filepath.Join(root, "pi"), fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "--version" ]; then echo 1.5.2; exit 0; fi
+if [ "$1" = "--no-extensions" ]; then echo ollama-pi-ready; exit 0; fi
+echo "$@" >> %q
+`, log))
+
+			var pulled []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req struct{ Model, Name string }
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Errorf("%s: %v", r.URL.Path, err)
+				}
+				switch r.URL.Path {
+				case "/api/show":
+					if req.Model != model {
+						t.Errorf("unexpected model lookup: %q", req.Model)
+					}
+					if !tc.installed {
+						http.Error(w, `{"error":"not found"}`, http.StatusNotFound)
+						return
+					}
+					fmt.Fprint(w, `{}`)
+				case "/api/pull":
+					pulled = append(pulled, cmp.Or(req.Model, req.Name))
+					if tc.pullError {
+						fmt.Fprintln(w, `{"error":"file does not exist"}`)
+						return
+					}
+					fmt.Fprintln(w, `{"status":"success"}`)
+				default:
+					t.Errorf("unexpected request: %s", r.URL.Path)
+				}
+			}))
+			defer server.Close()
+			t.Setenv("OLLAMA_HOST", server.URL)
+			if tc.unreachable {
+				server.Close()
+			}
+
+			oldInteractive, oldConfirm := isInteractiveSession, DefaultConfirmPrompt
+			t.Cleanup(func() { isInteractiveSession, DefaultConfirmPrompt = oldInteractive, oldConfirm })
+			isInteractiveSession = func() bool { return tc.interactive }
+			var prompts []string
+			DefaultConfirmPrompt = func(prompt string, _ ConfirmOptions) (bool, error) {
+				prompts = append(prompts, prompt)
+				return !tc.decline, nil
+			}
+
+			policy := defaultLaunchPolicy(tc.interactive, tc.yes)
+			err := LaunchIntegration(t.Context(), IntegrationLaunchRequest{Name: "pi", ModelOverride: tc.model, ExtraArgs: tc.args, Policy: &policy})
+			if tc.wantErr == "" && err != nil || tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Fatalf("launch error = %v, want %q", err, tc.wantErr)
+			}
+			if tc.wantPrompt != slices.Equal(prompts, []string{"Download " + model + "?"}) || !tc.wantPrompt && len(prompts) != 0 {
+				t.Fatalf("unexpected prompts: %q", prompts)
+			}
+			if tc.wantPull != slices.Equal(pulled, []string{model}) || !tc.wantPull && len(pulled) != 0 {
+				t.Fatalf("unexpected downloads: %q", pulled)
+			}
+			got, err := os.ReadFile(log)
+			if err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+			if strings.TrimSpace(string(got)) != tc.wantLaunch {
+				t.Fatalf("Pi launch = %q, want %q", got, tc.wantLaunch)
 			}
 		})
 	}
